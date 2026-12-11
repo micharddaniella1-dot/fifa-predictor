@@ -5,12 +5,8 @@ import pandas as pd
 import xgboost as xgb
 import numpy as np
 import uvicorn
-import requests
 
 app = FastAPI(title="FIFA Predictor API")
-
-# --- Lien 1xBet ---
-API_1XBET_URL = "https://1xbet.com/service-api/LiveFeed/Get1x2_VZip?sports=85&count=120&lng=fr&mode=4&virtualSports=true"
 
 # --- Structure des données reçues de Lovable ---
 class MatchHistorique(BaseModel):
@@ -21,25 +17,12 @@ class MatchHistorique(BaseModel):
     mode: str # ex: "3x3", "4x4", "Penalty"
 
 class RequeteAnalyse(BaseModel):
-    match_a_analyser: Dict[str, Any]
+    match_a_analyser: Dict[str, Any] 
     historique: List[MatchHistorique]
 
 @app.get("/")
 def read_root():
     return {"status": "API FIFA Predictor est en ligne !"}
-
-# --- NOUVELLE ROUTE : Récupérer les données 1xBet ---
-@app.get("/live-1xbet")
-def get_live_1xbet():
-    try:
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36'
-        }
-        response = requests.get(API_1XBET_URL, headers=headers, timeout=10)
-        response.raise_for_status()
-        return response.json()
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Erreur lors de la récupération des données 1xBet : {str(e)}")
 
 # --- ROUTE D'ANALYSE XGBOOST ---
 @app.post("/analyser-fifa")
@@ -59,7 +42,7 @@ def analyser_fifa(requete: RequeteAnalyse):
     # 1. Préparation des données (Feature Engineering)
     df['total_buts'] = df['buts_dom'] + df['buts_ext']
     
-    # Cible : Est-ce qu'il y a eu plus de 4.5 buts ?
+    # Cible : Est-ce qu'il y a eu plus de 4.5 buts ? (Très courant en 3x3/4x4)
     df['target_over_4_5'] = (df['total_buts'] > 4.5).astype(int)
     
     # Encodage du mode de jeu
@@ -86,6 +69,7 @@ def analyser_fifa(requete: RequeteAnalyse):
     # 3. Préparation du match actuel à analyser
     mode_match = mode_mapping.get(requete.match_a_analyser['mode'], 1)
     
+    # On estime la moyenne de buts attendue pour ce match basé sur l'historique récent
     derniere_moyenne_dom = df['moyenne_buts_dom'].iloc[-1]
     derniere_moyenne_ext = df['moyenne_buts_ext'].iloc[-1]
     
