@@ -2,3 +2,6 @@ fastapi
 uvicorn
 numpy
 pydantic
+# Variante CPU d'XGBoost : meme bibliotheque, sans les ~300 Mo de
+# dependances CUDA du paquet xgboost standard (important sur Render).
+xgboost-cpu>=3.0,<4

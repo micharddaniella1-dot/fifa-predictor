@@ -20,16 +20,30 @@ simule le match un grand nombre de fois avec une loi binomiale negative
 mi-temps ne sont calcules que si l'historique contient les scores a la
 mi-temps ; sinon ils sont renvoyes a null avec l'explication, plutot que
 d'inventer des chiffres.
+
+Version 3 : un modele XGBoost (xgboost_model.py) s'entraine par mode sur
+l'historique, chaque jour via POST /entrainer (declenche par GitHub
+Actions) ou a la demande lors d'une analyse. Ses predictions sont
+melangees a la simulation statistique avec un poids qui vaut 0 tant que
+l'historique est petit (< 80 matchs dans le mode) et qui depend d'une
+validation chronologique. Le champ "modele" de la reponse dit ce qui a
+produit l'analyse. Voir README.md.
 """
 
+import hashlib
+import os
+import threading
+from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 import numpy as np
 import uvicorn
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, Header, HTTPException
 from pydantic import BaseModel, Field
 
-app = FastAPI(title="FIFA Predictor API", version="2.0.0")
+import xgboost_model
+
+app = FastAPI(title="FIFA Predictor API", version="3.0.0")
 
 NB_SIMULATIONS = 120_000
 SEUILS_DEUX_EQUIPES = (5, 6, 7, 8)
@@ -53,9 +67,174 @@ class RequeteAnalyse(BaseModel):
     historique: List[MatchHistorique]
 
 
+class RequeteEntrainement(BaseModel):
+    # Historique complet (tous modes). Vide = le serveur lit Supabase
+    # si SUPABASE_URL / SUPABASE_SERVICE_KEY sont definis sur Render.
+    historique: List[MatchHistorique] = []
+
+
 @app.get("/")
 def read_root():
     return {"status": "API FIFA Predictor est en ligne !"}
+
+
+# --- Cache des modeles XGBoost entraines --------------------------------------
+# Un bundle par mode (+ empreinte de l'historique) pour ne pas re-entrainer
+# a chaque analyse. Render gratuit : la memoire est perdue au redemarrage,
+# l'entrainement quotidien et l'entrainement a la demande la reconstruisent.
+_VERROU_ENTRAINEMENT = threading.Lock()
+_CACHE_MODELES: Dict[str, Dict[str, Any]] = {}
+_RAPPORTS_ENTRAINEMENT: Dict[str, Dict[str, Any]] = {}
+_DERNIER_ENTRAINEMENT: Optional[str] = None
+
+
+def _matchs_en_dicts(historique: List[MatchHistorique]) -> List[Dict[str, Any]]:
+    return [
+        {
+            "dom": _nom_equipe(m.dom),
+            "ext": _nom_equipe(m.ext),
+            "buts_dom": m.buts_dom,
+            "buts_ext": m.buts_ext,
+            "mode": _normaliser_mode(m.mode),
+            "mi_temps_dom": m.mi_temps_dom,
+            "mi_temps_ext": m.mi_temps_ext,
+        }
+        for m in historique
+    ]
+
+
+def _empreinte_historique(matchs: List[Dict[str, Any]]) -> str:
+    texte = ";".join(
+        f"{m['dom']}|{m['ext']}|{m['buts_dom']}|{m['buts_ext']}|"
+        f"{m['mi_temps_dom']}|{m['mi_temps_ext']}"
+        for m in matchs
+    )
+    return hashlib.sha256(texte.encode()).hexdigest()
+
+
+def _entrainer_et_cacher(mode: str, matchs: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """Entraine un mode (si besoin) et met le resultat en cache."""
+    global _DERNIER_ENTRAINEMENT
+    empreinte = _empreinte_historique(matchs)
+    with _VERROU_ENTRAINEMENT:
+        entree = _CACHE_MODELES.get(mode)
+        if entree is not None and entree["empreinte"] == empreinte:
+            return entree
+        resultat = xgboost_model.entrainer_mode(mode, matchs)
+        entree = {
+            "empreinte": empreinte,
+            "bundle": resultat["bundle"],
+            "rapport": resultat["rapport"],
+        }
+        _CACHE_MODELES[mode] = entree
+        _RAPPORTS_ENTRAINEMENT[mode] = resultat["rapport"]
+        _DERNIER_ENTRAINEMENT = resultat["rapport"]["entraine_le"]
+        return entree
+
+
+def _bundle_pour_analyse(mode: str, matchs: List[Dict[str, Any]]):
+    """Bundle XGBoost utilisable pour une analyse, ou None.
+
+    - Historique fourni assez grand (>= 80 matchs) : entrainement a la
+      demande, mis en cache par empreinte de l'historique.
+    - Sinon, modele deja entraine (entrainement quotidien) s'il existe.
+    """
+    if len(matchs) >= xgboost_model.MIN_MATCHS_XGBOOST:
+        return _entrainer_et_cacher(mode, matchs)["bundle"]
+    entree = _CACHE_MODELES.get(mode)
+    return entree["bundle"] if entree else None
+
+
+def _verifier_token_entrainement(token: Optional[str]) -> None:
+    attendu = os.environ.get("TRAINING_TOKEN")
+    if attendu and token != attendu:
+        raise HTTPException(
+            status_code=401,
+            detail="Token d'entrainement invalide ou absent "
+            "(en-tete X-Training-Token).",
+        )
+
+
+@app.post("/entrainer")
+def entrainer(
+    requete: RequeteEntrainement = RequeteEntrainement(),
+    x_training_token: Optional[str] = Header(default=None),
+):
+    """Entrainement quotidien : un modele XGBoost par mode.
+
+    Corps : {"historique": [...tous les matchs termines, tous modes...]}.
+    Corps vide : lecture de l'historique depuis Supabase si configure.
+    Protege par TRAINING_TOKEN si cette variable est definie sur Render.
+    """
+    _verifier_token_entrainement(x_training_token)
+    matchs = _matchs_en_dicts(requete.historique)
+    source = "historique_envoye"
+    avertissements: List[str] = []
+    if not matchs:
+        if xgboost_model.supabase_configure():
+            try:
+                matchs = xgboost_model.lire_historique_supabase()
+                source = "supabase"
+            except Exception as exc:
+                raise HTTPException(
+                    status_code=502,
+                    detail=f"Lecture Supabase impossible : {exc}",
+                )
+        else:
+            return {
+                "statut": "en_attente_configuration",
+                "message": "Aucun historique envoye et Supabase non configure "
+                "sur le serveur (SUPABASE_URL / SUPABASE_SERVICE_KEY). "
+                "Envoyer l'historique dans le corps de la requete ou "
+                "configurer Supabase sur Render. Voir README.md.",
+                "entraine_le": None,
+                "source": "aucune",
+                "modes": {},
+            }
+    if not matchs:
+        return {
+            "statut": "aucune_donnee",
+            "message": "Historique vide : rien a entrainer pour le moment.",
+            "entraine_le": None,
+            "source": source,
+            "modes": {},
+        }
+
+    par_mode: Dict[str, List[Dict[str, Any]]] = {}
+    for match in matchs:
+        par_mode.setdefault(_normaliser_mode(match["mode"]), []).append(match)
+
+    rapports: Dict[str, Any] = {}
+    for mode, matchs_mode in sorted(par_mode.items()):
+        entree = _entrainer_et_cacher(mode, matchs_mode)
+        rapports[mode] = entree["rapport"]
+        avertissement = xgboost_model.sauvegarder_rapport_supabase(
+            entree["rapport"]
+        )
+        if avertissement:
+            avertissements.append(avertissement)
+
+    return {
+        "statut": "termine",
+        "entraine_le": _DERNIER_ENTRAINEMENT,
+        "source": source,
+        "total_matchs": len(matchs),
+        "modes": rapports,
+        "avertissements": avertissements,
+    }
+
+
+@app.get("/modele")
+def modele():
+    """Etat de l'entrainement XGBoost (dernier rapport par mode)."""
+    return {
+        "version_api": app.version,
+        "xgboost_disponible": xgboost_model.XGB_DISPONIBLE,
+        "dernier_entrainement": _DERNIER_ENTRAINEMENT,
+        "supabase_configure": xgboost_model.supabase_configure(),
+        "min_matchs_xgboost": xgboost_model.MIN_MATCHS_XGBOOST,
+        "modes": _RAPPORTS_ENTRAINEMENT,
+    }
 
 
 # --- Utilitaires ------------------------------------------------------------
@@ -260,6 +439,53 @@ def _resultat(buts_a: np.ndarray, buts_b: np.ndarray) -> np.ndarray:
     return np.where(buts_a > buts_b, 0, np.where(buts_a == buts_b, 1, 2))
 
 
+def _scores_exacts(
+    buts_dom: np.ndarray, buts_ext: np.ndarray, nb: int = 12
+) -> List[Dict[str, Any]]:
+    """Scores exacts les plus probables, depuis la meme simulation que
+    les autres marches (donc coherents avec le melange XGBoost)."""
+    codes = buts_dom.astype(int) * 100 + buts_ext.astype(int)
+    uniques, comptes = np.unique(codes, return_counts=True)
+    ordre = np.argsort(-comptes)[:nb]
+    return [
+        {
+            "score": f"{int(uniques[i]) // 100}-{int(uniques[i]) % 100}",
+            "probabilite": _pct(comptes[i] / len(codes)),
+        }
+        for i in ordre
+    ]
+
+
+def _melanger_binaire(
+    marche: Dict[str, float], proba_oui_xgboost: Optional[float], poids: float
+) -> Dict[str, float]:
+    """Melange un marche Oui/Non (en %) avec la probabilite XGBoost."""
+    if proba_oui_xgboost is None or poids <= 0:
+        return marche
+    oui = (1 - poids) * (marche["oui"] / 100) + poids * proba_oui_xgboost
+    return {"oui": _pct(oui), "non": _pct(1 - oui)}
+
+
+def _melanger_multi(
+    marche: Dict[str, float],
+    etiquettes: List[str],
+    probas_xgboost: Optional[List[float]],
+    poids: float,
+) -> Dict[str, float]:
+    """Melange un marche a plusieurs issues (en %) avec XGBoost."""
+    if probas_xgboost is None or poids <= 0:
+        return marche
+    probas = np.array(
+        [
+            (1 - poids) * (marche[etiquette] / 100) + poids * probas_xgboost[i]
+            for i, etiquette in enumerate(etiquettes)
+        ],
+        dtype=float,
+    )
+    probas = probas / probas.sum()
+    return {etiquette: _pct(probas[i]) for i, etiquette in enumerate(etiquettes)}
+
+
 # --- Route d'analyse ------------------------------------------------------------
 @app.post("/analyser-fifa")
 def analyser_fifa(requete: RequeteAnalyse):
@@ -290,10 +516,60 @@ def analyser_fifa(requete: RequeteAnalyse):
             "pronostic": None,
             "confiance": 0.0,
             "total_matchs_analyses": 0,
+            "modele": {
+                "type": "statistique",
+                "poids_xgboost": 0.0,
+                "matchs_entrainement": 0,
+                "validation": None,
+                "entraine_le": None,
+            },
             "marches": None,
         }
 
     estimation = _estimer_buts_attendus(historique, equipe_dom, equipe_ext)
+
+    # --- Melange XGBoost + statistique -------------------------------------
+    # Poids 0 si historique petit ou validation mauvaise : dans ce cas
+    # l'analyse est exactement celle du modele statistique (v2).
+    matchs_dicts = _matchs_en_dicts(historique)
+    bundle = _bundle_pour_analyse(mode, matchs_dicts)
+    poids_xgboost = float(bundle["poids"]) if bundle else 0.0
+    prediction_xgboost = None
+    if bundle and poids_xgboost > 0:
+        prediction_xgboost = xgboost_model.predire_xgboost(
+            bundle, equipe_dom, equipe_ext
+        )
+        if prediction_xgboost["buts_attendus_dom"] is not None:
+            estimation["buts_attendus_dom"] = float(
+                np.clip(
+                    (1 - poids_xgboost) * estimation["buts_attendus_dom"]
+                    + poids_xgboost * prediction_xgboost["buts_attendus_dom"],
+                    0.1,
+                    15.0,
+                )
+            )
+        if prediction_xgboost["buts_attendus_ext"] is not None:
+            estimation["buts_attendus_ext"] = float(
+                np.clip(
+                    (1 - poids_xgboost) * estimation["buts_attendus_ext"]
+                    + poids_xgboost * prediction_xgboost["buts_attendus_ext"],
+                    0.1,
+                    15.0,
+                )
+            )
+    rapport_modele = bundle["rapport"] if bundle else None
+    info_modele = {
+        "type": (
+            "xgboost+statistique" if poids_xgboost > 0 else "statistique"
+        ),
+        "poids_xgboost": poids_xgboost,
+        "matchs_entrainement": (
+            rapport_modele["matchs"] if rapport_modele else 0
+        ),
+        "validation": rapport_modele["validation"] if rapport_modele else None,
+        "entraine_le": rapport_modele["entraine_le"] if rapport_modele else None,
+    }
+
     rng = np.random.default_rng(42)
     buts_dom, buts_ext = _simuler(
         estimation["buts_attendus_dom"],
@@ -331,7 +607,31 @@ def analyser_fifa(requete: RequeteAnalyse):
             "X": _pct(np.mean(buts_dom == buts_ext)),
             "2": _pct(np.mean(buts_dom < buts_ext)),
         },
+        # Scores exacts les plus probables (meme simulation, donc meme
+        # melange XGBoost que les autres marches).
+        "score_exact": _scores_exacts(buts_dom, buts_ext, nb=12),
     }
+
+    # Melange des marches classifies par XGBoost avec la simulation.
+    if prediction_xgboost is not None and poids_xgboost > 0:
+        marches["total_pair"] = _melanger_binaire(
+            marches["total_pair"],
+            prediction_xgboost["total_pair_oui"],
+            poids_xgboost,
+        )
+        marches["resultat"] = _melanger_multi(
+            marches["resultat"],
+            ["1", "X", "2"],
+            prediction_xgboost["resultat"],
+            poids_xgboost,
+        )
+        for seuil in SEUILS_DEUX_EQUIPES:
+            cle = f"chaque_equipe_{seuil}_ou_plus"
+            marches["deux_equipes_vont_marquer"][cle] = _melanger_binaire(
+                marches["deux_equipes_vont_marquer"][cle],
+                prediction_xgboost["seuils"].get(seuil),
+                poids_xgboost,
+            )
 
     # Marches de mi-temps : seulement si l'historique contient les scores
     # a la mi-temps, sinon on le dit clairement au lieu d'inventer.
@@ -341,14 +641,28 @@ def analyser_fifa(requete: RequeteAnalyse):
         marches["score_dans_chaque_mi_temps"] = None
         marches["total_premiere_mi_temps"] = None
         marches["total_deuxieme_mi_temps"] = None
+        marches["score_exact_mi_temps"] = None
         marches["mi_temps_message"] = (
             "Historique sans scores a la mi-temps : impossible de calculer "
             "MT-Fin et les totaux par mi-temps. Envoyer mi_temps_dom et "
             "mi_temps_ext pour chaque match historique."
         )
     else:
-        mt_dom = rng.binomial(buts_dom, mi_temps["part_dom"])
-        mt_ext = rng.binomial(buts_ext, mi_temps["part_ext"])
+        # Part de buts en 1re mi-temps : melange statistique / XGBoost
+        # (regresseurs mi-temps rapportes aux buts attendus XGBoost).
+        part_dom, part_ext = mi_temps["part_dom"], mi_temps["part_ext"]
+        if prediction_xgboost is not None and poids_xgboost > 0:
+            for cote, cle_part in (("dom", "part_dom"), ("ext", "part_ext")):
+                buts_mt_xgb = prediction_xgboost[f"mi_temps_{cote}"]
+                buts_xgb = prediction_xgboost[f"buts_attendus_{cote}"]
+                if buts_mt_xgb is not None and buts_xgb:
+                    part_xgb = float(np.clip(buts_mt_xgb / buts_xgb, 0.15, 0.85))
+                    if cote == "dom":
+                        part_dom = (1 - poids_xgboost) * part_dom + poids_xgboost * part_xgb
+                    else:
+                        part_ext = (1 - poids_xgboost) * part_ext + poids_xgboost * part_xgb
+        mt_dom = rng.binomial(buts_dom, part_dom)
+        mt_ext = rng.binomial(buts_ext, part_ext)
         deuxieme_dom = buts_dom - mt_dom
         deuxieme_ext = buts_ext - mt_ext
         total_mt = mt_dom + mt_ext
@@ -375,6 +689,20 @@ def analyser_fifa(requete: RequeteAnalyse):
         marches["total_deuxieme_mi_temps"] = _marches_total(
             total_deuxieme, _lignes_autour(float(total_deuxieme.mean()), nb=9)
         )
+        marches["score_exact_mi_temps"] = _scores_exacts(mt_dom, mt_ext, nb=8)
+        if prediction_xgboost is not None and poids_xgboost > 0:
+            marches["mt_fin"] = _melanger_multi(
+                marches["mt_fin"],
+                [f"{a}/{b}" for a in etiquettes for b in etiquettes],
+                prediction_xgboost["mt_fin"],
+                poids_xgboost,
+            )
+            marches["score_dans_chaque_mi_temps"] = _melanger_multi(
+                marches["score_dans_chaque_mi_temps"],
+                ["1>2", "1=2", "1<2"],
+                prediction_xgboost["score_mi_temps"],
+                poids_xgboost,
+            )
 
     # Pronostic principal (compatibilite avec l'ancien format) : la ligne
     # de total dont le "Plus de" est le plus proche de 70 %.
@@ -401,6 +729,7 @@ def analyser_fifa(requete: RequeteAnalyse):
         "pronostic": pronostic,
         "confiance": confiance,
         "total_matchs_analyses": nb_matchs,
+        "modele": info_modele,
         "buts_attendus": {
             "domicile": round(estimation["buts_attendus_dom"], 2),
             "exterieur": round(estimation["buts_attendus_ext"], 2),
